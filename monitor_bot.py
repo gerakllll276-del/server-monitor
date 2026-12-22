@@ -23,8 +23,8 @@ from aiogram.types import (
 from config import (
     ADMIN_ID,
     BOT_TOKEN,
-    CRYPTO_TOKEN,
-    PAY_INFO,
+    CP_LOGIN,
+    CP_SECRET,
     SUB_URL,
     XUI_PASS,
     XUI_URL,
@@ -40,8 +40,8 @@ logging.basicConfig(
 logger = logging.getLogger("server_bot")
 
 USERS_FILE = "/root/server_bot/users.json"
-CRYPTO_API_URL = "https://pay.crypt.bot/api"
-PRICE_RUB = "50"
+CRYSTALPAY_API_URL = "https://api.crystalpay.io/v2"
+PRICE_RUB = 50
 SUB_DAYS = 30
 DEVICE_LIMIT = 1
 WATCHED_SERVICES = ("x-ui", "AdGuardHome")
@@ -55,21 +55,6 @@ PENDING: dict[str, str] = {}
 admin_kb = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="📊 Системный монитор")]],
     resize_keyboard=True,
-)
-
-start_kb = InlineKeyboardMarkup(
-    inline_keyboard=[
-        [InlineKeyboardButton(text=f"💳 Оплатить подписку ({PRICE_RUB} ₽)", callback_data="choose_pay")]
-    ]
-)
-
-WELCOME_TEXT = (
-    "🛡 <b>House VPN — персональный быстрый доступ в сеть</b>\n\n"
-    "• <b>Локация:</b> Германия 🇩🇪 (высокая скорость без просадок)\n"
-    "• <b>Протоколы:</b> VLESS Reality / XHTTP (максимальная маскировка)\n"
-    f"• <b>Лимит:</b> <b>строго {DEVICE_LIMIT} устройство</b> на ключ, трафик безлимитный\n"
-    f"• <b>Тариф:</b> <b>{PRICE_RUB} ₽ / {SUB_DAYS} дней</b>\n\n"
-    "Нажмите кнопку ниже, чтобы выбрать способ оплаты и получить ключ:"
 )
 
 
@@ -92,14 +77,15 @@ def save_users(data: dict) -> None:
     os.replace(tmp_file, USERS_FILE)
 
 
-def get_user(tg_id: int, name: str | None) -> dict:
+def get_or_create_user(tg_id: int, username: str | None) -> dict:
     users = load_users()
     uid = str(tg_id)
     if uid not in users:
         users[uid] = {
-            "name": name or f"user_{uid[-4:]}",
+            "name": username or f"user_{uid[-4:]}",
             "email": f"tg_{uid}",
             "sub_id": uuid.uuid4().hex[:12],
+            "start": datetime.now().strftime("%Y-%m-%d"),
             "exp": (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d"),
         }
         save_users(users)
@@ -113,33 +99,35 @@ def is_sub_active(exp_str: str) -> bool:
         return False
 
 
-def calc_new_exp(cur_exp_str: str) -> str:
+def xui_login() -> requests.Session | None:
+    base_url = XUI_URL.rstrip("/")
+    s = requests.Session()
+    s.verify = False
     try:
-        cur_dt = datetime.strptime(cur_exp_str, "%Y-%m-%d")
-    except ValueError:
-        cur_dt = datetime.now()
-    base_dt = cur_dt if cur_dt > datetime.now() else datetime.now()
-    return (base_dt + timedelta(days=SUB_DAYS)).strftime("%Y-%m-%d")
+        res = s.post(
+            f"{base_url}/login",
+            data={"username": XUI_USER, "password": XUI_PASS},
+            timeout=5,
+        )
+        if res.status_code == 200 and res.json().get("success"):
+            return s
+    except Exception as e:
+        logger.error("Ошибка авторизации в 3X-UI: %s", e)
+    s.close()
+    return None
 
 
 def xui_sync_client(email: str, exp_date_str: str, sub_id: str) -> bool:
+    s = xui_login()
+    if not s:
+        return False
+
     base_url = XUI_URL.rstrip("/")
     exp_dt = datetime.strptime(exp_date_str, "%Y-%m-%d") + timedelta(hours=23, minutes=59)
     exp_ms = int(exp_dt.timestamp() * 1000)
 
     try:
-        with requests.Session() as s:
-            s.verify = False
-            login_res = s.post(
-                f"{base_url}/login",
-                data={"username": XUI_USER, "password": XUI_PASS},
-                timeout=8,
-            )
-            login_res.raise_for_status()
-            if not login_res.json().get("success"):
-                logger.error("Неудачный вход в 3X-UI")
-                return False
-
+        with s:
             inbounds_res = s.get(f"{base_url}/panel/api/inbounds/list", timeout=8).json()
             if not inbounds_res.get("success"):
                 logger.error("Ошибка получения inbounds из 3X-UI: %s", inbounds_res)
@@ -189,46 +177,98 @@ def xui_sync_client(email: str, exp_date_str: str, sub_id: str) -> bool:
         return False
 
 
-def create_crypto_invoice(uid: int) -> str | None:
-    headers = {"Crypto-Pay-API-Token": CRYPTO_TOKEN}
+def xui_get_traffic(email: str) -> float:
+    s = xui_login()
+    if not s:
+        return 0.0
+
+    base_url = XUI_URL.rstrip("/")
+    try:
+        with s:
+            res = s.get(
+                f"{base_url}/panel/api/inbounds/getClientTraffics/{email}",
+                timeout=5,
+            ).json()
+            if res.get("success") and res.get("obj"):
+                obj = res["obj"]
+                return (obj.get("up", 0) + obj.get("down", 0)) / (1024**3)
+    except Exception as e:
+        logger.error("Ошибка получения трафика для %s: %s", email, e)
+    return 0.0
+
+
+def build_profile_text(uid: int, u: dict, traffic_gb: float) -> str:
+    active = is_sub_active(u["exp"])
+    status_str = f"✅ Активна (до {u['exp']})" if active else "❌ Не оплачена"
+    start_date = u.get("start", "—")
+    name = html.escape(str(u.get("name", "")))
+
+    return (
+        f"🪪 <b>ID:</b> <code>{uid}</code>\n"
+        f"👤 <b>Профиль:</b> <code>{name}</code>\n\n"
+        f"ℹ️ <b>Информация о подписке:</b>\n"
+        f"├ <b>Сервер:</b> Германия 🇩🇪 (High-Speed DNS / Reality)\n"
+        f"├ <b>Тариф:</b> {SUB_DAYS} дней — {PRICE_RUB} ₽\n"
+        f"├ <b>Статус:</b> {status_str}\n"
+        f"├ <b>Дата начала:</b> {start_date}\n"
+        f"├ <b>Дата окончания:</b> {u['exp']}\n"
+        f"└ <b>Лимит устройств:</b> {DEVICE_LIMIT} (привязка по IP)\n\n"
+        f"📊 <b>Использование трафика:</b>\n"
+        f"└ <b>Общий:</b> <code>{traffic_gb:.2f} ГБ</code> из ∞"
+    )
+
+
+def client_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔌 Подключиться", callback_data="c_connect")],
+            [InlineKeyboardButton(text=f"💳 Оплатить / Продлить ({PRICE_RUB} ₽)", callback_data="c_pay")],
+            [InlineKeyboardButton(text="📖 Инструкция", callback_data="c_help")],
+        ]
+    )
+
+
+def create_cp_invoice(uid: int) -> str | None:
     payload = {
-        "currency_type": "fiat",
-        "fiat": "RUB",
+        "auth_login": CP_LOGIN,
+        "auth_secret": CP_SECRET,
         "amount": PRICE_RUB,
-        "description": f"House VPN — {SUB_DAYS} дней ({DEVICE_LIMIT} устройство)",
-        "expires_in": 3600,
+        "amount_currency": "RUB",
+        "type": "purchase",
+        "description": f"House Cloud DNS — подписка на {SUB_DAYS} дней ({DEVICE_LIMIT} устройство)",
+        "lifetime": 60,
     }
     try:
         resp = requests.post(
-            f"{CRYPTO_API_URL}/createInvoice",
-            headers=headers,
+            f"{CRYSTALPAY_API_URL}/invoice/create/",
             json=payload,
             timeout=10,
         )
         data = resp.json()
-        if resp.ok and data.get("ok"):
-            inv = data["result"]
-            PENDING[str(inv["invoice_id"])] = str(uid)
-            return inv["bot_invoice_url"]
-        logger.error("Ошибка создания счёта CryptoPay: %s", data)
+        if resp.ok and not data.get("error"):
+            PENDING[str(data["id"])] = str(uid)
+            return data["url"]
+        logger.error("Ошибка создания счёта CrystalPay: %s", data)
     except Exception as e:
-        logger.exception("Исключение при создании счёта CryptoPay: %s", e)
+        logger.exception("Исключение при создании счёта CrystalPay: %s", e)
     return None
 
 
-def fetch_invoices_status(invoice_ids: str) -> list[dict]:
-    headers = {"Crypto-Pay-API-Token": CRYPTO_TOKEN}
-    resp = requests.get(
-        f"{CRYPTO_API_URL}/getInvoices",
-        headers=headers,
-        params={"invoice_ids": invoice_ids},
-        timeout=10,
+def fetch_cp_invoice_state(inv_id: str) -> str | None:
+    resp = requests.post(
+        f"{CRYSTALPAY_API_URL}/invoice/info/",
+        json={
+            "auth_login": CP_LOGIN,
+            "auth_secret": CP_SECRET,
+            "id": inv_id,
+        },
+        timeout=8,
     )
     data = resp.json()
-    if resp.ok and data.get("ok"):
-        return data["result"].get("items", [])
-    logger.error("Ошибка проверки счетов CryptoPay: %s", data)
-    return []
+    if resp.ok and not data.get("error"):
+        return data.get("state")
+    logger.error("Ошибка проверки счёта %s в CrystalPay: %s", inv_id, data)
+    return None
 
 
 def is_service_active(service_name: str) -> bool:
@@ -259,228 +299,120 @@ def collect_sys_stats() -> dict:
     }
 
 
-def key_and_guide_text(sub_id: str, exp_str: str) -> str:
-    sub_link = html.escape(f"{SUB_URL}{sub_id}")
-    return (
-        f"🎉 <b>Доступ активирован до {exp_str}!</b>\n\n"
-        f"🔑 <b>Ваша личная ссылка подписки (строго на {DEVICE_LIMIT} устройство):</b>\n"
-        f"<code>{sub_link}</code>\n\n"
-        f"⚠️ <i>Ключ привязывается к 1 IP-адресу. При передаче другому человеку доступ автоматически блокируется.</i>\n\n"
-        f"📖 <b>Инструкция по подключению:</b>\n"
-        f"1. Скачайте <b>Happ</b> или <b>MantaRay</b> (Android), <b>Happ</b> / <b>Streisand</b> (iOS), <b>Hiddify</b> / <b>v2rayN</b> (ПК).\n"
-        f"2. Нажмите на ссылку выше, чтобы скопировать её.\n"
-        f"3. В приложении нажмите <b>«+»</b> → <b>«Импорт из буфера обмена»</b> и включите соединение."
-    )
-
-
-def active_menu_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="🔑 Показать ключ и инструкцию", callback_data="my_key")],
-            [InlineKeyboardButton(text=f"💳 Продлить ещё на {SUB_DAYS} дней ({PRICE_RUB} ₽)", callback_data="choose_pay")],
-        ]
-    )
-
-
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     if message.from_user.id == ADMIN_ID:
         await message.answer(
             "🖥 <b>Системный монитор активен.</b>\n"
-            f"Гибридная оплата (Ozon Банк + CryptoBot) и лимит {DEVICE_LIMIT} устройство работают.",
+            f"Оплата по картам РФ / СБП через CrystalPay и выдача ключей ({DEVICE_LIMIT} устройство) работают автоматически.",
             reply_markup=admin_kb,
             parse_mode="HTML",
         )
         return
 
-    user = get_user(
+    user = get_or_create_user(
         message.from_user.id,
         message.from_user.username or message.from_user.first_name,
     )
-    if is_sub_active(user["exp"]):
-        await message.answer(
-            f"✅ <b>Ваша подписка активна до {user['exp']}</b>",
-            reply_markup=active_menu_kb(),
-            parse_mode="HTML",
-        )
-    else:
-        await message.answer(WELCOME_TEXT, reply_markup=start_kb, parse_mode="HTML")
-
-
-@dp.callback_query(F.data == "choose_pay")
-async def cb_choose(call: types.CallbackQuery):
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=f"💳 Картой РФ / Ozon Банк ({PRICE_RUB} ₽)", callback_data="pay_card")],
-            [InlineKeyboardButton(text=f"⚡ CryptoBot — автовыдача ({PRICE_RUB} ₽)", callback_data="pay_crypto")],
-            [InlineKeyboardButton(text="⬅️ Назад", callback_data="to_start")],
-        ]
+    traffic = await asyncio.to_thread(xui_get_traffic, user["email"])
+    await message.answer(
+        build_profile_text(message.from_user.id, user, traffic),
+        reply_markup=client_kb(),
+        parse_mode="HTML",
     )
+
+
+@dp.callback_query(F.data == "c_back")
+async def cb_back(call: types.CallbackQuery):
+    user = get_or_create_user(
+        call.from_user.id,
+        call.from_user.username or call.from_user.first_name,
+    )
+    traffic = await asyncio.to_thread(xui_get_traffic, user["email"])
     await call.message.edit_text(
-        f"💳 <b>Выберите удобный способ оплаты ({PRICE_RUB} ₽ / {SUB_DAYS} дней):</b>",
-        reply_markup=kb,
+        build_profile_text(call.from_user.id, user, traffic),
+        reply_markup=client_kb(),
         parse_mode="HTML",
     )
     await call.answer()
 
 
-@dp.callback_query(F.data == "pay_card")
-async def cb_pay_card(call: types.CallbackQuery):
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=f"✅ Я перевёл {PRICE_RUB} ₽", callback_data="paid_done")],
-            [InlineKeyboardButton(text="⬅️ Назад", callback_data="choose_pay")],
-        ]
+@dp.callback_query(F.data == "c_connect")
+async def cb_connect(call: types.CallbackQuery):
+    user = get_or_create_user(
+        call.from_user.id,
+        call.from_user.username or call.from_user.first_name,
     )
-    await call.message.edit_text(
-        f"💳 <b>Оплата переводом на карту ({PRICE_RUB} ₽)</b>\n\n"
-        f"Переведите ровно <b>{PRICE_RUB} ₽</b> на карту:\n"
-        f"<code>{html.escape(str(PAY_INFO))}</code>\n\n"
-        f"После перевода нажмите кнопку <b>«✅ Я перевёл {PRICE_RUB} ₽»</b> — ключ придёт сразу после проверки.",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data == "paid_done")
-async def cb_paid_done(call: types.CallbackQuery):
-    uid = str(call.from_user.id)
-    user = get_user(call.from_user.id, call.from_user.username or call.from_user.first_name)
-    adm_kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text=f"✅ Выдать ключ (+{SUB_DAYS} дн.)", callback_data=f"ok_{uid}"),
-                InlineKeyboardButton(text="❌ Не пришло", callback_data=f"no_{uid}"),
-            ]
-        ]
-    )
-    await bot.send_message(
-        ADMIN_ID,
-        f"💰 <b>Перевод {PRICE_RUB} ₽ на Ozon Банк?</b>\n"
-        f"От: <b>{html.escape(user['name'])}</b> (<code>{uid}</code>)",
-        reply_markup=adm_kb,
-        parse_mode="HTML",
-    )
-    await call.message.edit_text(
-        "⏳ <b>Заявка отправлена на проверку!</b> Ключ и инструкция придут в этот чат сразу после подтверждения.",
-        parse_mode="HTML",
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data == "pay_crypto")
-async def cb_pay_crypto(call: types.CallbackQuery):
-    get_user(call.from_user.id, call.from_user.username or call.from_user.first_name)
-    url = await asyncio.to_thread(create_crypto_invoice, call.from_user.id)
-    if not url:
-        await call.answer("Ошибка создания счёта CryptoBot!", show_alert=True)
-        return
-
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=f"💸 Перейти к оплате ({PRICE_RUB} ₽)", url=url)],
-            [InlineKeyboardButton(text="⬅️ Назад", callback_data="choose_pay")],
-        ]
-    )
-    await call.message.edit_text(
-        f"⚡ <b>Автооплата через CryptoBot ({PRICE_RUB} ₽)</b>\n\n"
-        "Нажмите кнопку ниже — ключ и инструкция придут автоматически через 5–10 секунд после оплаты.",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data == "to_start")
-async def cb_to_start(call: types.CallbackQuery):
-    user = get_user(call.from_user.id, call.from_user.username or call.from_user.first_name)
-    if is_sub_active(user["exp"]):
-        await call.message.edit_text(
-            f"✅ <b>Ваша подписка активна до {user['exp']}</b>",
-            reply_markup=active_menu_kb(),
-            parse_mode="HTML",
-        )
-    else:
-        await call.message.edit_text(WELCOME_TEXT, reply_markup=start_kb, parse_mode="HTML")
-    await call.answer()
-
-
-@dp.callback_query(F.data == "my_key")
-async def cb_my_key(call: types.CallbackQuery):
-    user = get_user(call.from_user.id, call.from_user.username or call.from_user.first_name)
     if not is_sub_active(user["exp"]):
-        await call.message.edit_text(WELCOME_TEXT, reply_markup=start_kb, parse_mode="HTML")
-        await call.answer("Срок действия подписки истёк.", show_alert=True)
+        await call.answer(
+            f"Сначала оплатите подписку ({PRICE_RUB} ₽ / {SUB_DAYS} дней)!",
+            show_alert=True,
+        )
         return
 
-    back_kb = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="to_start")]]
+    sub_link = html.escape(f"{SUB_URL}{user['sub_id']}")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад в профиль", callback_data="c_back")]]
     )
     await call.message.edit_text(
-        key_and_guide_text(user["sub_id"], user["exp"]),
-        reply_markup=back_kb,
+        f"🔌 <b>Ваша личная ссылка подписки (строго {DEVICE_LIMIT} устройство):</b>\n\n"
+        f"<code>{sub_link}</code>\n\n"
+        "1. Нажмите на ссылку выше, чтобы скопировать её.\n"
+        "2. Откройте <b>Happ</b> или <b>MantaRay</b> → нажмите <b>«+»</b> → <b>«Импорт из буфера обмена»</b>.\n"
+        "3. Выберите сервер и включите соединение.",
+        reply_markup=kb,
         parse_mode="HTML",
     )
     await call.answer()
 
 
-@dp.callback_query(F.data.startswith("ok_"))
-async def cb_ok(call: types.CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer()
-        return
-
-    uid = call.data.replace("ok_", "", 1)
-    users = load_users()
-    if uid not in users:
-        await call.answer("Пользователь не найден.", show_alert=True)
-        return
-
-    new_exp = calc_new_exp(users[uid]["exp"])
-    users[uid]["exp"] = new_exp
-    save_users(users)
-
-    synced = await asyncio.to_thread(
-        xui_sync_client,
-        users[uid]["email"],
-        new_exp,
-        users[uid]["sub_id"],
+@dp.callback_query(F.data == "c_pay")
+async def cb_pay(call: types.CallbackQuery):
+    get_or_create_user(
+        call.from_user.id,
+        call.from_user.username or call.from_user.first_name,
     )
-    note = "✅ Ключ создан в 3X-UI" if synced else "⚠️ Проверьте XUI_URL/логин в config.py"
+    url = await asyncio.to_thread(create_cp_invoice, call.from_user.id)
+    if not url:
+        await call.answer(
+            "Ошибка создания счёта! Проверьте CP_LOGIN / CP_SECRET в config.py",
+            show_alert=True,
+        )
+        return
 
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"💳 Оплатить {PRICE_RUB} ₽ (Карта РФ / СБП)", url=url)],
+            [InlineKeyboardButton(text="⬅️ Назад в профиль", callback_data="c_back")],
+        ]
+    )
     await call.message.edit_text(
-        f"✅ Выдан доступ <b>{html.escape(users[uid]['name'])}</b> до <b>{new_exp}</b>\n{note}",
+        f"💳 <b>Оплата подписки — {PRICE_RUB} ₽ ({SUB_DAYS} дней)</b>\n\n"
+        "1. Нажмите кнопку ниже и выберите оплату <b>банковской картой РФ</b> или через <b>СБП</b>.\n"
+        "2. После успешного платежа подписка активируется <b>автоматически через 5–10 секунд</b> — "
+        "просто нажмите <b>«🔌 Подключиться»</b>.",
+        reply_markup=kb,
         parse_mode="HTML",
     )
-    try:
-        await bot.send_message(
-            int(uid),
-            key_and_guide_text(users[uid]["sub_id"], new_exp),
-            parse_mode="HTML",
-        )
-    except Exception as e:
-        logger.error("Не удалось отправить ключ пользователю %s: %s", uid, e)
-    await call.answer("Доступ выдан")
+    await call.answer()
 
 
-@dp.callback_query(F.data.startswith("no_"))
-async def cb_no(call: types.CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer()
-        return
-
-    uid = call.data.replace("no_", "", 1)
-    await call.message.edit_text(f"❌ Отклонено (<code>{uid}</code>).", parse_mode="HTML")
-    try:
-        await bot.send_message(
-            int(uid),
-            f"❌ Перевод на {PRICE_RUB} ₽ не найден. Проверьте реквизиты и попробуйте снова.",
-            reply_markup=start_kb,
-        )
-    except Exception as e:
-        logger.error("Не удалось отправить отказ пользователю %s: %s", uid, e)
-    await call.answer("Отклонено")
+@dp.callback_query(F.data == "c_help")
+async def cb_help(call: types.CallbackQuery):
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад в профиль", callback_data="c_back")]]
+    )
+    await call.message.edit_text(
+        "📖 <b>Инструкция по подключению:</b>\n\n"
+        "• <b>Android:</b> установите <b>Happ</b> или <b>MantaRay</b> (Google Play / GitHub).\n"
+        "• <b>iPhone / iPad:</b> установите <b>Happ</b> или <b>Streisand</b> (App Store).\n"
+        "• <b>Windows / Mac:</b> установите <b>Hiddify</b> или <b>v2rayN</b>.\n\n"
+        "После оплаты скопируйте ссылку в разделе <b>«🔌 Подключиться»</b> и добавьте через буфер обмена. "
+        f"Ключ привязывается к <b>{DEVICE_LIMIT} устройству</b>.",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await call.answer()
 
 
 @dp.message(F.text == "📊 Системный монитор")
@@ -493,11 +425,11 @@ async def sys_mon(message: types.Message):
     adg_ok = "✅" if stats["services"]["AdGuardHome"] else "❌"
 
     await message.answer(
-        "🖥 <b>Монитор:</b>\n"
-        f"⚡ ЦП: <code>{stats['cpu']}%</code> | 🧠 RAM: <code>{stats['ram']}%</code>\n"
-        f"💾 Диск: <code>{stats['disk']}%</code> | ⏱ Аптайм: <code>{stats['uptime_d']}д {stats['uptime_h']}ч</code>\n"
-        f"🌐 Трафик: ⬆️ <code>{stats['sent_gb']:.1f} ГБ</code> | ⬇️ <code>{stats['recv_gb']:.1f} ГБ</code>\n"
-        f"⚙️ Службы: 3X-UI {xui_ok} | AdGuard {adg_ok}",
+        "🖥 <b>Системный монитор:</b>\n\n"
+        f"⚡ <b>ЦП:</b> <code>{stats['cpu']}%</code> | 🧠 <b>RAM:</b> <code>{stats['ram']}%</code>\n"
+        f"💾 <b>Диск:</b> <code>{stats['disk']}%</code> | ⏱ <b>Аптайм:</b> <code>{stats['uptime_d']}д {stats['uptime_h']}ч</code>\n"
+        f"🌐 <b>Трафик:</b> ⬆️ <code>{stats['sent_gb']:.1f} ГБ</code> | ⬇️ <code>{stats['recv_gb']:.1f} ГБ</code>\n"
+        f"⚙️ <b>Службы:</b> 3X-UI {xui_ok} | AdGuard {adg_ok}",
         parse_mode="HTML",
     )
 
@@ -507,20 +439,21 @@ async def payment_checker():
         await asyncio.sleep(5)
         if not PENDING:
             continue
-        try:
-            ids = ",".join(PENDING.keys())
-            items = await asyncio.to_thread(fetch_invoices_status, ids)
-            for inv in items:
-                inv_id = str(inv["invoice_id"])
-                status = inv.get("status")
 
-                if status == "paid" and inv_id in PENDING:
-                    uid = PENDING.pop(inv_id)
+        for inv_id, uid in list(PENDING.items()):
+            try:
+                state = await asyncio.to_thread(fetch_cp_invoice_state, inv_id)
+                if state == "payed":
+                    PENDING.pop(inv_id, None)
                     users = load_users()
                     if uid not in users:
                         continue
 
-                    new_exp = calc_new_exp(users[uid]["exp"])
+                    cur = datetime.strptime(users[uid]["exp"], "%Y-%m-%d")
+                    if cur.date() < datetime.now().date():
+                        users[uid]["start"] = datetime.now().strftime("%Y-%m-%d")
+                    base_dt = cur if cur > datetime.now() else datetime.now()
+                    new_exp = (base_dt + timedelta(days=SUB_DAYS)).strftime("%Y-%m-%d")
                     users[uid]["exp"] = new_exp
                     save_users(users)
 
@@ -534,7 +467,7 @@ async def payment_checker():
                         try:
                             await bot.send_message(
                                 ADMIN_ID,
-                                f"⚠️ Пользователь <code>{uid}</code> оплатил через CryptoBot до {new_exp}, "
+                                f"⚠️ Пользователь <code>{uid}</code> оплатил подписку до {new_exp}, "
                                 "но синхронизация с 3X-UI не удалась!",
                                 parse_mode="HTML",
                             )
@@ -544,17 +477,19 @@ async def payment_checker():
                     try:
                         await bot.send_message(
                             int(uid),
-                            key_and_guide_text(users[uid]["sub_id"], new_exp),
+                            f"🎉 <b>Оплата {PRICE_RUB} ₽ прошла! Подписка активна до {new_exp}.</b>\n"
+                            "Нажмите «🔌 Подключиться», чтобы забрать ключ.",
+                            reply_markup=client_kb(),
                             parse_mode="HTML",
                         )
                     except Exception as e:
-                        logger.error("Не удалось отправить ключ пользователю %s: %s", uid, e)
+                        logger.error("Не удалось отправить уведомление пользователю %s: %s", uid, e)
 
-                elif status == "expired" and inv_id in PENDING:
+                elif state in ("expired", "failed", "unavailable"):
                     PENDING.pop(inv_id, None)
 
-        except Exception as e:
-            logger.exception("Ошибка в payment_checker: %s", e)
+            except Exception as e:
+                logger.exception("Ошибка в payment_checker для счёта %s: %s", inv_id, e)
 
 
 async def watchdog():
