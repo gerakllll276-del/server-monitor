@@ -12,12 +12,7 @@ import psutil
 import requests
 import urllib3
 from aiogram import Bot, Dispatcher, F, types
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -25,28 +20,54 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
-from config import ADMIN_ID, BOT_TOKEN, PAY_INFO, SUB_URL, XUI_PASS, XUI_URL, XUI_USER
+from config import (
+    ADMIN_ID,
+    BOT_TOKEN,
+    CRYPTO_TOKEN,
+    SUB_URL,
+    XUI_PASS,
+    XUI_URL,
+    XUI_USER,
+)
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
-BASE_XUI_URL = XUI_URL.rstrip("/")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("server_bot")
+
 USERS_FILE = "/root/server_bot/users.json"
+CRYPTO_API_URL = "https://pay.crypt.bot/api"
+PRICE_RUB = "50"
+SUB_DAYS = 30
+WATCHED_SERVICES = ("x-ui", "AdGuardHome")
 
-bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-
-class Form(StatesGroup):
-    add_name = State()
-
+# invoice_id -> tg_id (хранится в памяти до перезапуска бота)
+PENDING: dict[str, str] = {}
 
 admin_kb = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="📊 Системный монитор"), KeyboardButton(text="⚙️ Статус служб")],
-        [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🔄 Перезапустить X-UI")],
-    ],
+    keyboard=[[KeyboardButton(text="📊 Системный монитор")]],
     resize_keyboard=True,
+)
+
+start_kb = InlineKeyboardMarkup(
+    inline_keyboard=[
+        [InlineKeyboardButton(text=f"💳 Оплатить подписку ({PRICE_RUB} ₽)", callback_data="pay_step")]
+    ]
+)
+
+WELCOME_TEXT = (
+    "🛡 <b>House VPN — быстрый и стабильный доступ в сеть</b>\n\n"
+    "• <b>Локация:</b> Германия 🇩🇪 (высокая скорость без просадок)\n"
+    "• <b>Протоколы:</b> VLESS Reality / XHTTP (максимальная маскировка трафика)\n"
+    "• <b>Лимит:</b> до 3 устройств, без ограничений по трафику\n"
+    f"• <b>Тариф:</b> <b>{PRICE_RUB} ₽ / {SUB_DAYS} дней</b>\n\n"
+    "Нажмите кнопку ниже для автоматической оплаты и мгновенного получения ключа:"
 )
 
 
@@ -55,10 +76,9 @@ def load_users() -> dict:
         return {}
     try:
         with open(USERS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
+            return json.load(f)
     except Exception as e:
-        logging.error("Ошибка чтения %s: %s", USERS_FILE, e)
+        logger.error("Ошибка чтения %s: %s", USERS_FILE, e)
         return {}
 
 
@@ -70,352 +90,275 @@ def save_users(data: dict) -> None:
     os.replace(tmp_file, USERS_FILE)
 
 
-def xui_login() -> requests.Session | None:
-    s = requests.Session()
-    s.verify = False
-    try:
-        res = s.post(
-            f"{BASE_XUI_URL}/login",
-            data={"username": XUI_USER, "password": XUI_PASS},
-            timeout=5,
-        )
-        if res.status_code == 200 and res.json().get("success"):
-            return s
-    except Exception as e:
-        logging.warning("Ошибка входа в 3X-UI: %s", e)
-    return None
-
-
-def xui_sync_client(email: str, exp_date_str: str, sub_id: str) -> bool:
-    s = xui_login()
-    if not s:
-        return False
-
-    try:
-        exp_dt = datetime.strptime(exp_date_str, "%Y-%m-%d") + timedelta(hours=23, minutes=59)
-        exp_ms = int(exp_dt.timestamp() * 1000)
-
-        inbounds_res = s.get(f"{BASE_XUI_URL}/panel/api/inbounds/list", timeout=5).json()
-        if not inbounds_res.get("success"):
-            return False
-
-        for ib in inbounds_res.get("obj", []):
-            ib_id = ib["id"]
-            try:
-                settings = json.loads(ib.get("settings") or "{}")
-            except json.JSONDecodeError:
-                continue
-
-            clients = settings.get("clients", [])
-            found = next((c for c in clients if c.get("email") == email), None)
-
-            if found and "id" in found:
-                found["expiryTime"] = exp_ms
-                found["enable"] = True
-                found["subId"] = sub_id
-                s.post(
-                    f"{BASE_XUI_URL}/panel/api/inbounds/updateClient/{found['id']}",
-                    json={"id": ib_id, "settings": json.dumps({"clients": [found]})},
-                    timeout=5,
-                )
-            elif not found:
-                new_c = {
-                    "id": str(uuid.uuid4()),
-                    "flow": "xtls-rprx-vision" if str(ib.get("port")) == "443" else "",
-                    "email": email,
-                    "limitIp": 3,
-                    "totalGB": 0,
-                    "expiryTime": exp_ms,
-                    "enable": True,
-                    "tgId": "",
-                    "subId": sub_id,
-                }
-                s.post(
-                    f"{BASE_XUI_URL}/panel/api/inbounds/addClient",
-                    json={"id": ib_id, "settings": json.dumps({"clients": [new_c]})},
-                    timeout=5,
-                )
-        return True
-    except Exception as e:
-        logging.error("Ошибка синхронизации клиента %s в 3X-UI: %s", email, e)
-        return False
-
-
-def xui_get_traffic(email: str) -> float:
-    s = xui_login()
-    if not s:
-        return 0.0
-    try:
-        res = s.get(f"{BASE_XUI_URL}/panel/api/inbounds/getClientTraffics/{email}", timeout=5).json()
-        if res.get("success") and res.get("obj"):
-            obj = res["obj"]
-            return (obj.get("up", 0) + obj.get("down", 0)) / (1024 ** 3)
-    except Exception as e:
-        logging.warning("Ошибка получения трафика для %s: %s", email, e)
-    return 0.0
-
-
-def get_or_create_user(tg_id: int, username: str | None) -> dict:
+def get_user(tg_id: int, name: str | None) -> dict:
     users = load_users()
     uid = str(tg_id)
     if uid not in users:
         users[uid] = {
-            "name": username or f"user_{uid[-4:]}",
+            "name": name or f"user_{uid[-4:]}",
             "email": f"tg_{uid}",
             "sub_id": uuid.uuid4().hex[:12],
-            "start": datetime.now().strftime("%Y-%m-%d"),
             "exp": (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d"),
         }
         save_users(users)
     return users[uid]
 
 
-async def build_profile_text(uid: int | str, udata: dict) -> str:
-    active = datetime.strptime(udata["exp"], "%Y-%m-%d").date() >= datetime.now().date()
-    st = f"✅ Активна (до {udata['exp']})" if active else "❌ Не оплачена"
-    tr = await asyncio.to_thread(xui_get_traffic, udata["email"])
-    safe_name = html.escape(str(udata["name"]))
-
-    return (
-        f"🪪 <b>ID:</b> <code>{uid}</code>\n"
-        f"👤 <b>Профиль:</b> <code>{safe_name}</code>\n\n"
-        f"ℹ️ <b>Подписка (50 ₽ / 30 дн.):</b>\n"
-        f"├ <b>Статус:</b> {st}\n"
-        f"├ <b>Начало:</b> {udata['start']}\n"
-        f"├ <b>Окончание:</b> {udata['exp']}\n"
-        f"└ <b>Устройств:</b> до 3\n\n"
-        f"📊 <b>Трафик:</b> <code>{tr:.2f} ГБ</code> из ∞"
-    )
-
-
-def client_inline_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="🔌 Подключиться", callback_data="c_connect")],
-            [InlineKeyboardButton(text="💳 Оплатить / Продлить (50 ₽)", callback_data="c_pay")],
-            [InlineKeyboardButton(text="📖 Инструкция", callback_data="c_help")],
-        ]
-    )
-
-
-async def safe_edit_text(message: types.Message, text: str, reply_markup: InlineKeyboardMarkup | None = None):
+def is_sub_active(exp_str: str) -> bool:
     try:
-        await message.edit_text(text, reply_markup=reply_markup)
-    except TelegramBadRequest as e:
-        if "message is not modified" not in str(e):
-            raise
-
-
-@dp.message(Command("start"))
-async def cmd_start(message: types.Message, state: FSMContext):
-    await state.clear()
-    if message.from_user.id == ADMIN_ID:
-        await message.answer("👋 Панель администратора активна!", reply_markup=admin_kb)
-        return
-
-    u = get_or_create_user(
-        message.from_user.id,
-        message.from_user.username or message.from_user.first_name,
-    )
-    text = await build_profile_text(message.from_user.id, u)
-    await message.answer(text, reply_markup=client_inline_kb())
-
-
-@dp.callback_query(F.data == "c_back")
-async def cb_back(call: types.CallbackQuery):
-    u = get_or_create_user(
-        call.from_user.id,
-        call.from_user.username or call.from_user.first_name,
-    )
-    text = await build_profile_text(call.from_user.id, u)
-    await safe_edit_text(call.message, text, reply_markup=client_inline_kb())
-    await call.answer()
-
-
-@dp.callback_query(F.data == "c_connect")
-async def cb_conn(call: types.CallbackQuery):
-    u = get_or_create_user(
-        call.from_user.id,
-        call.from_user.username or call.from_user.first_name,
-    )
-    if datetime.strptime(u["exp"], "%Y-%m-%d").date() < datetime.now().date():
-        await call.answer("Сначала оплатите подписку (50 ₽ / 30 дней)!", show_alert=True)
-        return
-
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="c_back")]]
-    )
-    sub_link = html.escape(f"{SUB_URL}{u['sub_id']}")
-    await safe_edit_text(
-        call.message,
-        f"🔌 <b>Ваша ссылка подписки:</b>\n\n"
-        f"<code>{sub_link}</code>\n\n"
-        f"Скопируйте её и добавьте в <b>Happ</b> или <b>MantaRay</b> через «Импорт из буфера обмена».",
-        reply_markup=kb,
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data == "c_pay")
-async def cb_pay(call: types.CallbackQuery):
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="✅ Я оплатил (50 ₽)", callback_data="c_paid")],
-            [InlineKeyboardButton(text="⬅️ Назад", callback_data="c_back")],
-        ]
-    )
-    await safe_edit_text(
-        call.message,
-        f"💳 <b>Оплата (30 дней — 50 ₽)</b>\n\n"
-        f"Переведите <b>50 ₽</b> на реквизиты:\n"
-        f"<code>{html.escape(str(PAY_INFO))}</code>\n\n"
-        f"После перевода нажмите кнопку ниже.",
-        reply_markup=kb,
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data == "c_paid")
-async def cb_paid(call: types.CallbackQuery):
-    uid = str(call.from_user.id)
-    u = get_or_create_user(
-        call.from_user.id,
-        call.from_user.username or call.from_user.first_name,
-    )
-    adm_kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="✅ Подтвердить (+30 дн.)", callback_data=f"ok_{uid}"),
-                InlineKeyboardButton(text="❌ Отклонить", callback_data=f"no_{uid}"),
-            ]
-        ]
-    )
-    safe_name = html.escape(str(u["name"]))
-    await bot.send_message(
-        ADMIN_ID,
-        f"💰 <b>Заявка на оплату (50 ₽)!</b>\nОт: <b>{safe_name}</b> (<code>{uid}</code>)",
-        reply_markup=adm_kb,
-    )
-    await safe_edit_text(
-        call.message,
-        "⏳ <b>Заявка отправлена!</b> Ожидайте подтверждения платежа.",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="⬅️ В профиль", callback_data="c_back")]]
-        ),
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data == "c_help")
-async def cb_help(call: types.CallbackQuery):
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="c_back")]]
-    )
-    await safe_edit_text(
-        call.message,
-        "📖 <b>Приложения:</b>\n"
-        "• Android: <b>Happ</b> / <b>MantaRay</b>\n"
-        "• iOS: <b>Happ</b> / <b>Streisand</b>\n"
-        "• ПК: <b>Hiddify</b> / <b>v2rayN</b>",
-        reply_markup=kb,
-    )
-    await call.answer()
-
-
-@dp.callback_query(F.data.startswith("ok_"))
-async def cb_ok(call: types.CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer("Нет доступа", show_alert=True)
-        return
-
-    uid = call.data.removeprefix("ok_")
-    users = load_users()
-    if uid not in users:
-        await call.answer("Пользователь не найден", show_alert=True)
-        return
-
-    cur = datetime.strptime(users[uid]["exp"], "%Y-%m-%d")
-    base_dt = cur if cur > datetime.now() else datetime.now()
-    new_exp = (base_dt + timedelta(days=30)).strftime("%Y-%m-%d")
-    users[uid]["exp"] = new_exp
-    save_users(users)
-
-    synced = await asyncio.to_thread(
-        xui_sync_client, users[uid]["email"], new_exp, users[uid]["sub_id"]
-    )
-    note = "✅ Ключ в 3X-UI активирован" if synced else "⚠️ Проверьте логин/пароль 3X-UI в config.py"
-    safe_name = html.escape(str(users[uid]["name"]))
-
-    await safe_edit_text(
-        call.message,
-        f"✅ Оплата <b>{safe_name}</b> подтверждена до <b>{new_exp}</b>!\n{note}",
-    )
-    await call.answer("Подтверждено")
-
-    try:
-        await bot.send_message(
-            int(uid),
-            f"🎉 <b>Оплата подтверждена!</b> Доступ открыт до <b>{new_exp}</b>.",
-            reply_markup=client_inline_kb(),
-        )
-    except Exception as e:
-        logging.warning("Не удалось уведомить пользователя %s: %s", uid, e)
-
-
-@dp.callback_query(F.data.startswith("no_"))
-async def cb_no(call: types.CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer("Нет доступа", show_alert=True)
-        return
-
-    uid = call.data.removeprefix("no_")
-    await safe_edit_text(call.message, f"❌ Заявка <code>{html.escape(uid)}</code> отклонена.")
-    await call.answer("Отклонено")
-
-    try:
-        await bot.send_message(int(uid), "❌ Оплата не найдена. Напишите администратору.")
-    except Exception as e:
-        logging.warning("Не удалось уведомить пользователя %s: %s", uid, e)
-
-
-def is_active(name: str) -> bool:
-    try:
-        res = subprocess.run(["systemctl", "is-active", name], capture_output=True, text=True, timeout=5)
-        return res.stdout.strip() == "active"
-    except Exception:
+        return datetime.strptime(exp_str, "%Y-%m-%d").date() >= datetime.now().date()
+    except ValueError:
         return False
 
 
-def users_view() -> tuple[str, InlineKeyboardMarkup]:
-    users = load_users()
-    now = datetime.now().date()
-    lines = ["👥 <b>Пользователи:</b>\n"] if users else ["👥 <b>Список пуст.</b>"]
-    btns = [[InlineKeyboardButton(text="➕ Добавить вручную (+30 дн.)", callback_data="u_add")]]
+def xui_sync_client(email: str, exp_date_str: str, sub_id: str) -> bool:
+    base_url = XUI_URL.rstrip("/")
+    exp_dt = datetime.strptime(exp_date_str, "%Y-%m-%d") + timedelta(hours=23, minutes=59)
+    exp_ms = int(exp_dt.timestamp() * 1000)
 
-    for i, (uid, u) in enumerate(users.items(), 1):
-        days = (datetime.strptime(u["exp"], "%Y-%m-%d").date() - now).days
-        status = f"✅ +{days} дн." if days >= 0 else "❌ истёк"
-        safe_name = html.escape(str(u["name"]))
-        lines.append(f"{i}. <b>{safe_name}</b> (<code>{html.escape(uid)}</code>) — {status} ({u['exp']})")
-        btns.append(
-            [
-                InlineKeyboardButton(text=f"⏳ +30д: {u['name'][:15]}", callback_data=f"ext_{uid}"),
-                InlineKeyboardButton(text=f"🗑 {u['name'][:15]}", callback_data=f"del_{uid}"),
-            ]
+    try:
+        with requests.Session() as s:
+            s.verify = False
+            login_res = s.post(
+                f"{base_url}/login",
+                data={"username": XUI_USER, "password": XUI_PASS},
+                timeout=8,
+            )
+            login_res.raise_for_status()
+            if not login_res.json().get("success"):
+                logger.error("Неудачный вход в 3X-UI")
+                return False
+
+            inbounds_res = s.get(f"{base_url}/panel/api/inbounds/list", timeout=8).json()
+            if not inbounds_res.get("success"):
+                logger.error("Ошибка получения inbounds из 3X-UI: %s", inbounds_res)
+                return False
+
+            for ib in inbounds_res.get("obj", []):
+                ib_id = ib["id"]
+                settings = json.loads(ib["settings"])
+                clients = settings.get("clients", [])
+                found = next((c for c in clients if c.get("email") == email), None)
+
+                if found:
+                    found["expiryTime"] = exp_ms
+                    found["enable"] = True
+                    found["subId"] = sub_id
+                    res = s.post(
+                        f"{base_url}/panel/api/inbounds/updateClient/{found['id']}",
+                        json={"id": ib_id, "settings": json.dumps({"clients": [found]})},
+                        timeout=8,
+                    )
+                else:
+                    new_client = {
+                        "id": str(uuid.uuid4()),
+                        "flow": "xtls-rprx-vision" if str(ib.get("port")) == "443" else "",
+                        "email": email,
+                        "limitIp": 3,
+                        "totalGB": 0,
+                        "expiryTime": exp_ms,
+                        "enable": True,
+                        "tgId": "",
+                        "subId": sub_id,
+                    }
+                    res = s.post(
+                        f"{base_url}/panel/api/inbounds/addClient",
+                        json={"id": ib_id, "settings": json.dumps({"clients": [new_client]})},
+                        timeout=8,
+                    )
+
+                if not res.ok or not res.json().get("success"):
+                    logger.error("Ошибка обновления inbound %s: %s", ib_id, res.text)
+                    return False
+
+        return True
+    except Exception as e:
+        logger.exception("Ошибка синхронизации с 3X-UI: %s", e)
+        return False
+
+
+def create_crypto_invoice(uid: int) -> str | None:
+    headers = {"Crypto-Pay-API-Token": CRYPTO_TOKEN}
+    payload = {
+        "currency_type": "fiat",
+        "fiat": "RUB",
+        "amount": PRICE_RUB,
+        "description": f"House VPN — подписка на {SUB_DAYS} дней",
+        "expires_in": 3600,
+    }
+    try:
+        resp = requests.post(
+            f"{CRYPTO_API_URL}/createInvoice",
+            headers=headers,
+            json=payload,
+            timeout=10,
         )
+        data = resp.json()
+        if resp.ok and data.get("ok"):
+            inv = data["result"]
+            PENDING[str(inv["invoice_id"])] = str(uid)
+            return inv["bot_invoice_url"]
+        logger.error("Ошибка создания счёта CryptoPay: %s", data)
+    except Exception as e:
+        logger.exception("Исключение при создании счёта CryptoPay: %s", e)
+    return None
 
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=btns)
+
+def fetch_invoices_status(invoice_ids: str) -> list[dict]:
+    headers = {"Crypto-Pay-API-Token": CRYPTO_TOKEN}
+    resp = requests.get(
+        f"{CRYPTO_API_URL}/getInvoices",
+        headers=headers,
+        params={"invoice_ids": invoice_ids},
+        timeout=10,
+    )
+    data = resp.json()
+    if resp.ok and data.get("ok"):
+        return data["result"].get("items", [])
+    logger.error("Ошибка проверки счетов CryptoPay: %s", data)
+    return []
 
 
-def get_system_stats() -> tuple[float, float, float, int, float, float]:
+def is_service_active(service_name: str) -> bool:
+    res = subprocess.run(
+        ["systemctl", "is-active", service_name],
+        capture_output=True,
+        text=True,
+    )
+    return res.stdout.strip() == "active"
+
+
+def collect_sys_stats() -> dict:
     cpu = psutil.cpu_percent(0.5)
-    ram = psutil.virtual_memory().percent
-    disk = psutil.disk_usage("/").percent
+    ram = psutil.virtual_memory()
+    disk = psutil.disk_usage("/")
     net = psutil.net_io_counters()
-    sec = int(time.time() - psutil.boot_time())
-    sent_gb = net.bytes_sent / (1024 ** 3)
-    recv_gb = net.bytes_recv / (1024 ** 3)
-    return cpu, ram, disk, sec, sent_gb, recv_gb
+    uptime_sec = int(time.time() - psutil.boot_time())
+    services = {srv: is_service_active(srv) for srv in WATCHED_SERVICES}
+    return {
+        "cpu": cpu,
+        "ram": ram.percent,
+        "disk": disk.percent,
+        "uptime_d": uptime_sec // 86400,
+        "uptime_h": (uptime_sec % 86400) // 3600,
+        "sent_gb": net.bytes_sent / (1024**3),
+        "recv_gb": net.bytes_recv / (1024**3),
+        "services": services,
+    }
+
+
+def key_and_guide_text(sub_id: str, exp_str: str, paid: bool = False) -> str:
+    header = (
+        f"🎉 <b>Оплата прошла! Доступ активирован до {exp_str}</b>"
+        if paid
+        else f"🔑 <b>Ваша подписка активна до {exp_str}</b>"
+    )
+    sub_link = html.escape(f"{SUB_URL}{sub_id}")
+    return (
+        f"{header}\n\n"
+        f"🔑 <b>Ваша персональная ссылка подписки (нажмите, чтобы скопировать):</b>\n"
+        f"<code>{sub_link}</code>\n\n"
+        f"📖 <b>Пошаговая инструкция по подключению:</b>\n\n"
+        f"<b>1. Скачайте приложение под ваше устройство:</b>\n"
+        f"• <b>Android:</b> <b>Happ</b> или <b>MantaRay</b> (Google Play / GitHub)\n"
+        f"• <b>iPhone / iPad:</b> <b>Happ</b> или <b>Streisand</b> (App Store)\n"
+        f"• <b>Windows / Mac:</b> <b>Hiddify</b> или <b>v2rayN</b>\n\n"
+        f"<b>2. Добавьте ключ в приложение:</b>\n"
+        f"• Скопируйте ссылку выше одним нажатием.\n"
+        f"• Откройте приложение → нажмите <b>«+»</b> → выберите <b>«Импорт из буфера обмена»</b> (или <i>Добавить из буфера</i>).\n"
+        f"• Выберите любой сервер из списка и нажмите кнопку подключения."
+    )
+
+
+def active_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔑 Показать ключ и инструкцию", callback_data="my_key")],
+            [InlineKeyboardButton(text=f"💳 Продлить ещё на {SUB_DAYS} дней ({PRICE_RUB} ₽)", callback_data="pay_step")],
+        ]
+    )
+
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    if message.from_user.id == ADMIN_ID:
+        await message.answer(
+            "🖥 <b>Системный монитор активен.</b>\n"
+            "Оплата и выдача ключей пользователям работают полностью автоматически.",
+            reply_markup=admin_kb,
+            parse_mode="HTML",
+        )
+        return
+
+    user = get_user(
+        message.from_user.id,
+        message.from_user.username or message.from_user.first_name,
+    )
+    if is_sub_active(user["exp"]):
+        await message.answer(
+            f"✅ <b>Ваша подписка активна до {user['exp']}</b>",
+            reply_markup=active_menu_kb(),
+            parse_mode="HTML",
+        )
+    else:
+        await message.answer(WELCOME_TEXT, reply_markup=start_kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "pay_step")
+async def cb_pay(call: types.CallbackQuery):
+    get_user(call.from_user.id, call.from_user.username or call.from_user.first_name)
+    url = await asyncio.to_thread(create_crypto_invoice, call.from_user.id)
+    if not url:
+        await call.answer("Ошибка создания счёта, проверьте CRYPTO_TOKEN!", show_alert=True)
+        return
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"💸 Перейти к оплате ({PRICE_RUB} ₽)", url=url)],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="to_start")],
+        ]
+    )
+    await call.message.edit_text(
+        f"💳 <b>Счёт на {PRICE_RUB} ₽ ({SUB_DAYS} дней) сформирован!</b>\n\n"
+        f"1. Нажмите <b>«💸 Перейти к оплате ({PRICE_RUB} ₽)»</b> (можно оплатить картой через P2P или криптовалютой в CryptoBot).\n"
+        "2. Сразу после оплаты ключ и инструкция <b>автоматически придут в этот чат</b> в течение 5–10 секунд.",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data == "to_start")
+async def cb_to_start(call: types.CallbackQuery):
+    user = get_user(call.from_user.id, call.from_user.username or call.from_user.first_name)
+    if is_sub_active(user["exp"]):
+        await call.message.edit_text(
+            f"✅ <b>Ваша подписка активна до {user['exp']}</b>",
+            reply_markup=active_menu_kb(),
+            parse_mode="HTML",
+        )
+    else:
+        await call.message.edit_text(WELCOME_TEXT, reply_markup=start_kb, parse_mode="HTML")
+    await call.answer()
+
+
+@dp.callback_query(F.data == "my_key")
+async def cb_my_key(call: types.CallbackQuery):
+    user = get_user(call.from_user.id, call.from_user.username or call.from_user.first_name)
+    if not is_sub_active(user["exp"]):
+        await call.message.edit_text(WELCOME_TEXT, reply_markup=start_kb, parse_mode="HTML")
+        await call.answer("Срок действия подписки истёк.", show_alert=True)
+        return
+
+    back_kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="to_start")]]
+    )
+    await call.message.edit_text(
+        key_and_guide_text(user["sub_id"], user["exp"], paid=False),
+        reply_markup=back_kb,
+        parse_mode="HTML",
+    )
+    await call.answer()
 
 
 @dp.message(F.text == "📊 Системный монитор")
@@ -423,155 +366,113 @@ async def sys_mon(message: types.Message):
     if message.from_user.id != ADMIN_ID:
         return
 
-    cpu, ram, disk, sec, sent_gb, recv_gb = await asyncio.to_thread(get_system_stats)
+    stats = await asyncio.to_thread(collect_sys_stats)
+    xui_ok = "✅" if stats["services"]["x-ui"] else "❌"
+    adg_ok = "✅" if stats["services"]["AdGuardHome"] else "❌"
+
     await message.answer(
-        f"🖥 <b>Монитор:</b>\n"
-        f"⚡ ЦП: {cpu}% | 🧠 RAM: {ram}%\n"
-        f"💾 Диск: {disk}% | ⏱ Аптайм: {sec // 86400}д {(sec % 86400) // 3600}ч\n"
-        f"🌐 Трафик: ⬆️ {sent_gb:.1f} ГБ | ⬇️ {recv_gb:.1f} ГБ"
+        "🖥 <b>Системный монитор:</b>\n\n"
+        f"⚡ <b>ЦП:</b> <code>{stats['cpu']}%</code> | 🧠 <b>RAM:</b> <code>{stats['ram']}%</code>\n"
+        f"💾 <b>Диск:</b> <code>{stats['disk']}%</code> | ⏱ <b>Аптайм:</b> <code>{stats['uptime_d']}д {stats['uptime_h']}ч</code>\n"
+        f"🌐 <b>Трафик:</b> ⬆️ <code>{stats['sent_gb']:.1f} ГБ</code> | ⬇️ <code>{stats['recv_gb']:.1f} ГБ</code>\n"
+        f"⚙️ <b>Службы:</b> 3X-UI {xui_ok} | AdGuard {adg_ok}",
+        parse_mode="HTML",
     )
 
 
-@dp.message(F.text == "⚙️ Статус служб")
-async def srv_status(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        return
+async def payment_checker():
+    while True:
+        await asyncio.sleep(5)
+        if not PENDING:
+            continue
+        try:
+            ids = ",".join(PENDING.keys())
+            items = await asyncio.to_thread(fetch_invoices_status, ids)
+            for inv in items:
+                inv_id = str(inv["invoice_id"])
+                status = inv.get("status")
 
-    xui_ok, adg_ok = await asyncio.gather(
-        asyncio.to_thread(is_active, "x-ui"),
-        asyncio.to_thread(is_active, "AdGuardHome"),
-    )
-    await message.answer(
-        f"⚙️ <b>Службы:</b>\n"
-        f"• 3X-UI: {'✅' if xui_ok else '❌'}\n"
-        f"• AdGuard: {'✅' if adg_ok else '❌'}"
-    )
+                if status == "paid" and inv_id in PENDING:
+                    uid = PENDING.pop(inv_id)
+                    users = load_users()
+                    if uid not in users:
+                        continue
 
+                    cur_exp = datetime.strptime(users[uid]["exp"], "%Y-%m-%d")
+                    base_dt = cur_exp if cur_exp > datetime.now() else datetime.now()
+                    new_exp = (base_dt + timedelta(days=SUB_DAYS)).strftime("%Y-%m-%d")
+                    users[uid]["exp"] = new_exp
+                    save_users(users)
 
-@dp.message(F.text == "🔄 Перезапустить X-UI")
-async def restart_xui(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        return
+                    synced = await asyncio.to_thread(
+                        xui_sync_client,
+                        users[uid]["email"],
+                        new_exp,
+                        users[uid]["sub_id"],
+                    )
+                    if not synced:
+                        try:
+                            await bot.send_message(
+                                ADMIN_ID,
+                                f"⚠️ Пользователь <code>{uid}</code> оплатил подписку до {new_exp}, "
+                                f"но синхронизация с 3X-UI не удалась!",
+                                parse_mode="HTML",
+                            )
+                        except Exception as e:
+                            logger.error("Не удалось уведомить админа: %s", e)
 
-    await asyncio.to_thread(subprocess.run, ["systemctl", "restart", "x-ui"], timeout=15)
-    await message.answer("🔄 3X-UI перезапущен!")
+                    try:
+                        await bot.send_message(
+                            int(uid),
+                            key_and_guide_text(users[uid]["sub_id"], new_exp, paid=True),
+                            parse_mode="HTML",
+                        )
+                    except Exception as e:
+                        logger.error("Не удалось отправить ключ пользователю %s: %s", uid, e)
 
+                elif status == "expired" and inv_id in PENDING:
+                    PENDING.pop(inv_id, None)
 
-@dp.message(F.text == "👥 Пользователи")
-async def show_users(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    t, kb = users_view()
-    await message.answer(t, reply_markup=kb)
-
-
-@dp.callback_query(F.data == "u_add")
-async def cb_add(call: types.CallbackQuery, state: FSMContext):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer("Нет доступа", show_alert=True)
-        return
-
-    await state.set_state(Form.add_name)
-    await call.message.answer("✍️ Введите имя:")
-    await call.answer()
-
-
-@dp.message(Form.add_name)
-async def proc_add(message: types.Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    if not message.text or not message.text.strip():
-        await message.answer("✍️ Введите текстовое имя:")
-        return
-
-    name = message.text.strip()[:25]
-    uid = f"man_{uuid.uuid4().hex[:6]}"
-    exp = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d")
-
-    users = load_users()
-    users[uid] = {
-        "name": name,
-        "email": uid,
-        "sub_id": uuid.uuid4().hex[:12],
-        "start": datetime.now().strftime("%Y-%m-%d"),
-        "exp": exp,
-    }
-    save_users(users)
-
-    synced = await asyncio.to_thread(xui_sync_client, uid, exp, users[uid]["sub_id"])
-    await state.clear()
-
-    sub_link = html.escape(f"{SUB_URL}{users[uid]['sub_id']}")
-    warn = "" if synced else "\n⚠️ Не удалось синхронизировать с 3X-UI"
-    await message.answer(
-        f"✅ Добавлен <b>{html.escape(name)}</b> до <b>{exp}</b>\n<code>{sub_link}</code>{warn}"
-    )
-
-
-@dp.callback_query(F.data.startswith("ext_"))
-async def cb_ext(call: types.CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer("Нет доступа", show_alert=True)
-        return
-
-    uid = call.data.removeprefix("ext_")
-    users = load_users()
-    if uid in users:
-        cur = datetime.strptime(users[uid]["exp"], "%Y-%m-%d")
-        base_dt = cur if cur > datetime.now() else datetime.now()
-        users[uid]["exp"] = (base_dt + timedelta(days=30)).strftime("%Y-%m-%d")
-        save_users(users)
-
-        await asyncio.to_thread(
-            xui_sync_client, users[uid]["email"], users[uid]["exp"], users[uid]["sub_id"]
-        )
-
-    t, kb = users_view()
-    await safe_edit_text(call.message, t, reply_markup=kb)
-    await call.answer("Продлено на 30 дней")
-
-
-@dp.callback_query(F.data.startswith("del_"))
-async def cb_del(call: types.CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer("Нет доступа", show_alert=True)
-        return
-
-    uid = call.data.removeprefix("del_")
-    users = load_users()
-    if uid in users:
-        del users[uid]
-        save_users(users)
-
-    t, kb = users_view()
-    await safe_edit_text(call.message, t, reply_markup=kb)
-    await call.answer("Удалено из списка")
+        except Exception as e:
+            logger.exception("Ошибка в payment_checker: %s", e)
 
 
 async def watchdog():
-    alerts = {"x-ui": False, "AdGuardHome": False}
+    alerts = {srv: False for srv in WATCHED_SERVICES}
     while True:
         await asyncio.sleep(60)
-        for s in ("x-ui", "AdGuardHome"):
-            ok = await asyncio.to_thread(is_active, s)
-            if not ok and not alerts[s]:
-                alerts[s] = True
-                try:
-                    await bot.send_message(ADMIN_ID, f"🚨 Служба <b>{s}</b> упала!")
-                except Exception as e:
-                    logging.warning("Ошибка отправки алерта по %s: %s", s, e)
-            elif ok and alerts[s]:
-                alerts[s] = False
+        for service in WATCHED_SERVICES:
+            try:
+                ok = await asyncio.to_thread(is_service_active, service)
+                if not ok and not alerts[service]:
+                    alerts[service] = True
+                    await bot.send_message(
+                        ADMIN_ID,
+                        f"🚨 <b>ВНИМАНИЕ!</b> Служба <code>{service}</code> упала!",
+                        parse_mode="HTML",
+                    )
+                elif ok and alerts[service]:
+                    alerts[service] = False
+                    await bot.send_message(
+                        ADMIN_ID,
+                        f"✅ Служба <code>{service}</code> снова работает.",
+                        parse_mode="HTML",
+                    )
+            except Exception as e:
+                logger.error("Ошибка в watchdog для %s: %s", service, e)
 
 
 async def main():
-    wd_task = asyncio.create_task(watchdog())
+    tasks = [
+        asyncio.create_task(payment_checker()),
+        asyncio.create_task(watchdog()),
+    ]
     try:
         await dp.start_polling(bot)
     finally:
-        wd_task.cancel()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await bot.session.close()
 
 
