@@ -22,7 +22,10 @@ USERS_FILE = "/root/server_bot/users.json"
 PENDING = {}
 
 admin_kb = ReplyKeyboardMarkup(
-    keyboard=[[KeyboardButton(text="📊 Системный монитор"), KeyboardButton(text="/profile")]],
+    keyboard=[
+        [KeyboardButton(text="📊 Системный монитор"), KeyboardButton(text="👥 Пользователи")],
+        [KeyboardButton(text="/profile")],
+    ],
     resize_keyboard=True,
 )
 
@@ -54,7 +57,7 @@ def xui_login():
     return None
 
 
-def xui_sync_client(email, exp_date_str, sub_id):
+def xui_sync_client(email, exp_date_str, sub_id, enable=True):
     s = xui_login()
     if not s:
         return False
@@ -68,13 +71,13 @@ def xui_sync_client(email, exp_date_str, sub_id):
         clients = settings.get("clients", [])
         found = next((c for c in clients if c.get("email") == email), None)
         if found:
-            found["expiryTime"], found["enable"], found["subId"], found["limitIp"] = exp_ms, True, sub_id, 1
+            found["expiryTime"], found["enable"], found["subId"], found["limitIp"] = exp_ms, enable, sub_id, 1
             s.post(
                 f"{XUI_URL}/panel/api/inbounds/updateClient/{found['id']}",
                 json={"id": ib_id, "settings": json.dumps({"clients": [found]})},
                 timeout=5,
             )
-        else:
+        elif enable:
             new_c = {
                 "id": str(uuid.uuid4()),
                 "flow": "xtls-rprx-vision" if str(ib.get("port")) == "443" else "",
@@ -180,14 +183,109 @@ async def cmd_profile(message: types.Message):
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     if message.from_user.id == ADMIN_ID:
-        await message.answer(
-            "🖥 **Системный монитор активен.**\nНажмите **`/profile`**, чтобы открыть личный кабинет.",
-            reply_markup=admin_kb,
-            parse_mode="Markdown",
-        )
+        await message.answer("🖥 **Панель разработчика активна.**", reply_markup=admin_kb, parse_mode="Markdown")
         return
     u = get_or_create_user(message.from_user.id, message.from_user.username or message.from_user.first_name)
     await message.answer(build_profile_text(message.from_user.id, u), reply_markup=client_kb(), parse_mode="Markdown")
+
+
+@dp.message(F.text == "👥 Пользователи")
+async def adm_users(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    users = load_users()
+    if not users:
+        await message.answer("Список пользователей пока пуст.")
+        return
+    rows = []
+    for uid, u in users.items():
+        active = datetime.strptime(u["exp"], "%Y-%m-%d").date() >= datetime.now().date()
+        icon = "🟢" if active else "🔴"
+        rows.append([InlineKeyboardButton(text=f"{icon} {u['name']} (до {u['exp']})", callback_data=f"u_{uid}")])
+    await message.answer(
+        f"👥 **Пользователи ({len(users)}):**",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        parse_mode="Markdown",
+    )
+
+
+@dp.callback_query(F.data.startswith("u_"))
+async def adm_user_card(call: types.CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    uid = call.data.replace("u_", "", 1)
+    users = load_users()
+    if uid not in users:
+        return
+    u = users[uid]
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Продлить на 30 дней", callback_data=f"add30_{uid}")],
+            [InlineKeyboardButton(text="🚫 Отключить доступ", callback_data=f"ban_{uid}")],
+            [InlineKeyboardButton(text="⬅️ К списку", callback_data="u_list")],
+        ]
+    )
+    await call.message.edit_text(
+        f"👤 **{u['name']}** (`{uid}`)\n📅 Подписка до: **{u['exp']}**\n🔑 SubID: `{u['sub_id']}`",
+        reply_markup=kb,
+        parse_mode="Markdown",
+    )
+
+
+@dp.callback_query(F.data == "u_list")
+async def adm_u_list(call: types.CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    users = load_users()
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=f"{'🟢' if datetime.strptime(u['exp'], '%Y-%m-%d').date() >= datetime.now().date() else '🔴'} {u['name']} (до {u['exp']})",
+                callback_data=f"u_{uid}",
+            )
+        ]
+        for uid, u in users.items()
+    ]
+    await call.message.edit_text(
+        f"👥 **Пользователи ({len(users)}):**",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        parse_mode="Markdown",
+    )
+
+
+@dp.callback_query(F.data.startswith("add30_"))
+async def adm_add30(call: types.CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    uid = call.data.replace("add30_", "", 1)
+    users = load_users()
+    if uid not in users:
+        return
+    cur = datetime.strptime(users[uid]["exp"], "%Y-%m-%d")
+    if cur.date() < datetime.now().date():
+        users[uid]["start"] = datetime.now().strftime("%Y-%m-%d")
+    new_exp = ((cur if cur > datetime.now() else datetime.now()) + timedelta(days=30)).strftime("%Y-%m-%d")
+    users[uid]["exp"] = new_exp
+    save_users(users)
+    synced = xui_sync_client(users[uid]["email"], new_exp, users[uid]["sub_id"], True)
+    await call.answer(f"Продлено до {new_exp} ({'3X-UI OK' if synced else 'ошибка входа 3X-UI'})", show_alert=True)
+    await adm_user_card(call)
+
+
+@dp.callback_query(F.data.startswith("ban_"))
+async def adm_ban(call: types.CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    uid = call.data.replace("ban_", "", 1)
+    users = load_users()
+    if uid not in users:
+        return
+    yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    users[uid]["exp"] = yesterday
+    save_users(users)
+    xui_sync_client(users[uid]["email"], yesterday, users[uid]["sub_id"], False)
+    await call.answer("Доступ отключён!", show_alert=True)
+    await adm_user_card(call)
 
 
 @dp.callback_query(F.data == "c_back")
