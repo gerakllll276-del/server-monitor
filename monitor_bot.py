@@ -549,6 +549,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-EOF
-systemctl restart server_bot 2>/dev/null || { pkill -f /root/server_bot/bot.py; sleep 1; nohup /root/server_bot/venv/bin/python /root/server_bot/bot.py >/root/server_bot/bot.log 2>&1 & }
-sleep 2 && tail -n 10 /root/server_bot/bot.log && echo "BOT_UPDATED_OK"
