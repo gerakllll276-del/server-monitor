@@ -1,4 +1,3 @@
-cp /root/server_bot/bot.py /root/server_bot/bot.py.bak && cat << 'EOF' > /root/server_bot/bot.py
 import asyncio, json, os, uuid, subprocess, secrets
 from datetime import datetime, timedelta
 import requests, urllib3
