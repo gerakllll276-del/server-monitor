@@ -22,7 +22,7 @@ from config import ADMIN_ID, BOT_TOKEN, SUB_URL, XUI_PASS, XUI_URL, XUI_USER
 try:
     from config import SBP_INFO
 except ImportError:
-    SBP_INFO = "+7 999 000-00-00 (Укажите реквизиты в config.py)"
+    SBP_INFO = "+7 999 000-00-00 (Ozon Bank)"
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -97,7 +97,7 @@ def xui_sync_client(email, exp_date_str, sub_id, enable=True):
                 c["subId"] = sub_id
                 c["limitIp"] = 1
                 if c.get("totalGB", 0) == 0:
-                    c["totalGB"] = 107374182400  # 100 ГБ защита канала
+                    c["totalGB"] = 107374182400
                 s.post(
                     f"{XUI_URL}/panel/api/inbounds/updateClient/{c['id']}",
                     json={"id": ib_id, "settings": json.dumps({"clients": [c]})},
@@ -109,7 +109,7 @@ def xui_sync_client(email, exp_date_str, sub_id, enable=True):
                     "flow": "xtls-rprx-vision" if str(ib.get("port")) == "443" else "",
                     "email": email,
                     "limitIp": 1,
-                    "totalGB": 107374182400,  # 100 ГБ на клиента
+                    "totalGB": 107374182400,
                     "expiryTime": exp_ms,
                     "enable": True,
                     "tgId": "",
@@ -155,21 +155,33 @@ def get_or_create_user(tg_id, username):
     return users[uid]
 
 
+def make_bar(gb, limit=100):
+    filled = min(10, int((gb / limit) * 10))
+    return "▓" * filled + "░" * (10 - filled)
+
+
 def build_profile_text(uid, u):
     exp = datetime.strptime(u["exp"], "%Y-%m-%d").date()
-    active = exp >= datetime.now().date()
-    st = "🟢 Активна" if active else "🔴 Не активна"
+    today = datetime.now().date()
+    days_left = (exp - today).days
+    if days_left >= 0:
+        st = f"🟢 **Активна** (осталось `{days_left}` дн.)"
+    else:
+        st = "🔴 **Не активна** (требуется продление)"
     gb = round(xui_get_traffic(u["email"]), 2)
+    bar = make_bar(gb, 100)
     return (
-        f"🛡 **House VPN — Личный кабинет**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"👤 **ID профиля:** `{uid}`\n"
-        f"📡 **Статус:** {st}\n"
-        f"📅 **Действует до:** `{u['exp']}`\n"
-        f"📊 **Трафик:** `{gb} / 100 ГБ`\n"
-        f"📱 **Лимит:** `1 устройство`\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"Выберите нужное действие ниже:"
+        f"🛡 **HOUSE VPN • Приватный доступ**\n"
+        f"╭─────────────────────────╮\n"
+        f"│ 👤 **ID профиля:** `{uid}`\n"
+        f"│ 📡 **Статус:** {st}\n"
+        f"│ 📅 **Оплачено до:** `{u['exp']}`\n"
+        f"│ 📊 **Трафик:** `{gb} / 100 ГБ`\n"
+        f"│      `[{bar}]`\n"
+        f"│ 📱 **Устройства:** `строго 1 шт.`\n"
+        f"╰─────────────────────────╯\n\n"
+        f"⚡️ _Протокол VLESS-Reality • Германия + РФ Мост_\n"
+        f"👇 **Выберите раздел управления:**"
     )
 
 
@@ -177,14 +189,25 @@ def client_kb():
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="📲 Подключиться", callback_data="c_connect"),
                 InlineKeyboardButton(
-                    text="💳 Продлить (50 ₽ / 30 дн.)", callback_data="c_pay"
+                    text="📲 Подключиться (Телефон)", callback_data="c_connect"
+                ),
+                InlineKeyboardButton(
+                    text="💻 Установить на ПК", callback_data="c_pc"
                 ),
             ],
             [
-                InlineKeyboardButton(text="📖 Инструкция", callback_data="c_help"),
+                InlineKeyboardButton(
+                    text="💳 Продлить подписку • 50 ₽ / 30 дн.", callback_data="c_pay"
+                )
+            ],
+            [
+                InlineKeyboardButton(text="📖 Гайд: Телефон", callback_data="c_help"),
+                InlineKeyboardButton(text="✨ О сервисе", callback_data="c_about"),
+            ],
+            [
                 InlineKeyboardButton(text="📄 Правила", callback_data="c_rules"),
+                InlineKeyboardButton(text="🆘 Поддержка", callback_data="c_support"),
             ],
         ]
     )
@@ -195,9 +218,8 @@ async def cmd_start(message: types.Message):
     u = get_or_create_user(
         message.from_user.id, message.from_user.username or message.from_user.first_name
     )
-    kb = admin_kb if message.from_user.id == ADMIN_ID else None
-    if kb:
-        await message.answer("👑 Панель администратора активна", reply_markup=kb)
+    if message.from_user.id == ADMIN_ID:
+        await message.answer("👑 Панель администратора активна", reply_markup=admin_kb)
     await message.answer(
         build_profile_text(str(message.from_user.id), u),
         reply_markup=client_kb(),
@@ -224,21 +246,67 @@ async def cb_connect(call: types.CallbackQuery):
         call.from_user.id, call.from_user.username or call.from_user.first_name
     )
     if datetime.strptime(u["exp"], "%Y-%m-%d").date() < datetime.now().date():
-        await call.answer("Сначала оплатите подписку (50 ₽ / 30 дней)!", show_alert=True)
+        await call.answer(
+            "Сначала активируйте подписку (50 ₽ / 30 дней)!", show_alert=True
+        )
         return
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="💻 Как переслать эту ссылку на ПК?", callback_data="c_pc"
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ Назад в кабинет", callback_data="c_back")],
+        ]
+    )
+    await call.message.edit_text(
+        f"🔑 **Ваша персональная ссылка подписки:**\n"
+        f"_(Нажмите на адрес ниже — он скопируется автоматически)_\n\n"
+        f"`{SUB_URL}{u['sub_id']}`\n\n"
+        f"🚀 **Быстрый запуск на смартфоне:**\n"
+        f"1. Откройте **Happ** (или **MantaRay** / **Streisand**).\n"
+        f"2. Нажмите **«+» → «Вставить из буфера обмена»**.\n"
+        f"3. В списке появятся 2 локации:\n"
+        f"   • **🇩🇪 Германия** — для обычного интернета и Wi-Fi.\n"
+        f"   • **🇷🇺➡️🇩🇪 РФ Мост** — при ограничениях мобильной сети.\n\n"
+        f"⚠️ _Ссылка привязана к 1 устройству — не передавайте её другим._",
+        reply_markup=kb,
+        parse_mode="Markdown",
+    )
+
+
+@dp.callback_query(F.data == "c_pc")
+async def cb_pc(call: types.CallbackQuery):
+    u = get_or_create_user(
+        call.from_user.id, call.from_user.username or call.from_user.first_name
+    )
+    is_active = datetime.strptime(u["exp"], "%Y-%m-%d").date() >= datetime.now().date()
+    sub_block = (
+        f"🔑 **Ваша ссылка для ПК (нажмите для копирования):**\n`{SUB_URL}{u['sub_id']}`\n\n"
+        if is_active
+        else "🔒 _Сначала оформите подписку, чтобы здесь появилась ваша ссылка._\n\n"
+    )
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="⬅️ Назад в кабинет", callback_data="c_back")]
         ]
     )
     await call.message.edit_text(
-        f"🔑 **Ваша личная ссылка подписки (строго 1 устройство):**\n\n"
-        f"`{SUB_URL}{u['sub_id']}`\n\n"
-        f"1. Нажмите на ссылку выше, чтобы скопировать.\n"
-        f"2. Откройте приложение **Happ** (или **MantaRay** / **v2rayNG**).\n"
-        f"3. Нажмите **«+» → «Импорт из буфера обмена»**.",
+        f"💻 **Установка House VPN на компьютер (Windows / Mac)**\n\n"
+        f"{sub_block}"
+        f"📤 **Как правильно переслать ссылку с телефона на ПК (без ошибок):**\n"
+        f"1. **Самый простой способ:** откройте этот бот в **Telegram на компьютере** (Telegram Desktop или `web.telegram.org`) и скопируйте ссылку прямо там в 1 клик.\n"
+        f"2. Через «Избранное»: скопируйте только саму ссылку (начинается с https://...), вставьте её отдельным пустым сообщением в чат «Избранное» в Telegram без лишних слов и откройте на ПК.\n"
+        f"3. Если пересылаете знакомому/на второй ПК: пересылайте только чистую ссылку без текста вокруг, иначе программа на ПК выдаст ошибку импорта.\n\n"
+        f"🛠 Пошаговая настройка на Windows / macOS:\n"
+        f"1. Скачайте бесплатный клиент Hiddify (hiddify.com) или v2rayN (для Windows).\n"
+        f"2. Скопируйте вашу ссылку https://... в буфер обмена (Ctrl + C).\n"
+        f"3. В Hiddify нажмите «Новый профиль» → «Добавить из буфера обмена» (в v2rayN: Подписки → Настройка подписок → Добавить и нажмите Обновить подписку).\n"
+        f"4. Выберите сервер 🇩🇪 Германия и нажмите большую кнопку подключения!",
         reply_markup=kb,
         parse_mode="Markdown",
+        disable_web_page_preview=True,
     )
 
 
@@ -246,16 +314,52 @@ async def cb_connect(call: types.CallbackQuery):
 async def cb_help(call: types.CallbackQuery):
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="⬅️ Назад в кабинет", callback_data="c_back")]
+            [
+                InlineKeyboardButton(
+                    text="💻 Инструкция для ПК", callback_data="c_pc"
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ Назад в кабинет", callback_data="c_back")],
         ]
     )
     await call.message.edit_text(
-        "📖 **Инструкция по подключению House VPN**\n\n"
-        "• **Android:** установите **Happ** или **MantaRay**.\n"
-        "• **iPhone / iPad:** установите **Happ** или **Streisand** из App Store.\n"
-        "• **Windows / Mac:** установите **Hiddify** или **v2rayN**.\n\n"
-        "Скопируйте личную ссылку в разделе **«📲 Подключиться»** и добавьте её в приложение через буфер обмена.\n"
-        "_(При смене сети или блокировках нажимайте кнопку обновления ↻ рядом с подпиской)_.",
+        "📖 Подробная инструкция для смартфонов\n\n"
+        "📱 Android:\n"
+        "• Установите MantaRay или v2rayNG из Google Play (или Happ с официального сайта happ.su).\n"
+        "• Скопируйте ссылку в разделе «📲 Подключиться».\n"
+        "• В приложении нажмите «+» → «Импорт из буфера обмена» и включите тумблер.\n\n"
+        "🍏 iPhone / iPad (iOS):\n"
+        "• Скачайте Happ или Streisand в App Store.\n"
+        "• Скопируйте ссылку подписки и нажмите «+» → «Вставить из буфера».\n"
+        "• Разрешите добавление конфигурации VPN в настройках iPhone.\n\n"
+        "🔄 Полезный совет: если пропал интернет или вышли обновления маршрутов, нажмите значок ↻ (Обновить подписку) рядом с названием профиля.",
+        reply_markup=kb,
+        parse_mode="Markdown",
+        disable_web_page_preview=True,
+    )
+
+
+@dp.callback_query(F.data == "c_about")
+async def cb_about(call: types.CallbackQuery):
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="💳 Оформить за 50 ₽", callback_data="c_pay"
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ Назад в кабинет", callback_data="c_back")],
+        ]
+    )
+    await call.message.edit_text(
+        "✨ Почему выбирают HOUSE VPN?\n\n"
+        "🚀 Высокая скорость без тормозов:\n"
+        "Выделенный европейский канал с поддержкой YouTube в 4K, Telegram, соцсетей и нейросетей без задержек.\n\n"
+        "🛡 Невидимость для блокировок (VLESS + Reality):\n"
+        "Трафик маскируется под обычное посещение крупных сайтов — соединение стабильно работает даже в сложных сетях.\n\n"
+        "🧹 Чистый интернет без рекламы:\n"
+        "На уровне сервера встроен DNS-фильтр, который автоматически режет навязчивые баннеры и трекеры.\n\n"
+        "💎 Честная цена — всего 50 ₽ в месяц без скрытых списаний и автопродлений.",
         reply_markup=kb,
         parse_mode="Markdown",
     )
@@ -269,11 +373,31 @@ async def cb_rules(call: types.CallbackQuery):
         ]
     )
     await call.message.edit_text(
-        "📄 **Правила сервиса House VPN**\n\n"
-        "• Подписка действует **30 дней** на **1 устройство** (лимит трафика — 100 ГБ/мес).\n"
-        "• Передача личной ссылки третьим лицам запрещена.\n"
-        "• Запрещено использование сервиса для спама, DDoS и скачивания торрентов.\n"
-        "• Возврат средств после активации и выдачи ключа не производится.",
+        "📄 Правила пользования HOUSE VPN\n\n"
+        "1. Лимит устройств: 1 подписка = строго 1 активное устройство одновременно (можно перенести на ПК или телефон, отключив на старом).\n"
+        "2. Пакет трафика: включено 100 ГБ на 30 дней — этого с запасом хватает на видео, мессенджеры и работу.\n"
+        "3. Запрещено: передавать личную ссылку третьим лицам, качать торренты и использовать сервер для спама или сетевых атак.\n"
+        "4. Возврат средств: после активации подписки и получения ключа услуга считается оказанной.",
+        reply_markup=kb,
+        parse_mode="Markdown",
+    )
+
+
+@dp.callback_query(F.data == "c_support")
+async def cb_support(call: types.CallbackQuery):
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Назад в кабинет", callback_data="c_back")]
+        ]
+    )
+    await call.message.edit_text(
+        "🆘 Служба заботы HOUSE VPN\n\n"
+        "Возникли сложности с подключением на телефоне или ПК, не прошёл платёж или нужна помощь с настройкой?\n\n"
+        "• Проверьте, что у вас не включён второй VPN одновременно.\n"
+        "• Нажмите кнопку ↻ (Обновить подписку) внутри приложения.\n"
+        "• Если вопрос не решился — просто напишите администратору, указав ваш ID: {}.".format(
+            call.from_user.id
+        ),
         reply_markup=kb,
         parse_mode="Markdown",
     )
@@ -288,22 +412,27 @@ async def cb_pay(call: types.CallbackQuery):
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="⭐ Telegram Stars (35 ⭐ — авто)", callback_data="pay_stars"
+                    text="💳 Перевод по СБП / Карте (50 ₽ • по чеку)",
+                    callback_data="pay_sbp",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="💳 Перевод СБП / Карта (50 ₽ — по чеку)",
-                    callback_data="pay_sbp",
+                    text="⭐ Telegram Stars (35 ⭐ • мгновенно)",
+                    callback_data="pay_stars",
                 )
             ],
             [InlineKeyboardButton(text="⬅️ Назад в кабинет", callback_data="c_back")],
         ]
     )
     await call.message.edit_text(
-        "💳 **Оплата подписки House VPN**\n\n"
-        "📦 **Тариф:** `30 дней` (1 устройство, до 100 ГБ)\n"
-        "💰 **Стоимость:** `50 ₽` (или `35 ⭐`)\n\n"
+        "💳 Продление подписки HOUSE VPN\n"
+        "─────────────────────────\n"
+        "📦 Тариф: 30 дней (Полный доступ)\n"
+        "📱 Устройства: 1 устройство\n"
+        "📊 Трафик: 100 ГБ\n"
+        "💰 К оплате: 50 ₽ (или 35 ⭐)\n"
+        "─────────────────────────\n"
         "Выберите удобный способ оплаты:",
         reply_markup=kb,
         parse_mode="Markdown",
@@ -343,7 +472,7 @@ async def on_stars_paid(message: types.Message):
         save_users(users)
         xui_sync_client(users[uid]["email"], new_exp, users[uid]["sub_id"])
         await message.answer(
-            f"✅ Оплата Stars прошла!\nПодписка House VPN активна до {new_exp}.",
+            f"✅ Оплата Stars прошла успешно!\nПодписка House VPN активна до {new_exp}.",
             reply_markup=client_kb(),
             parse_mode="Markdown",
         )
@@ -358,10 +487,11 @@ async def cb_pay_sbp(call: types.CallbackQuery):
         ]
     )
     await call.message.edit_text(
-        f"💳 Оплата переводом (50 ₽)\n\n"
-        f"1. Переведите ровно 50 ₽ по реквизитам:\n{SBP_INFO}\n\n"
-        f"2. Отправьте в этот чат скриншот или PDF-чек об оплате.\n"
-        f"(Без прикреплённого чека заявка не отправляется).",
+        f"💳 Оплата переводом по СБП (50 ₽)\n\n"
+        f"1️⃣ Переведите ровно 50 ₽ по номеру телефона:\n"
+        f"{SBP_INFO}\n\n"
+        f"2️⃣ Отправьте в этот чат скриншот или PDF-чек об успешном переводе.\n"
+        f"(Заявка отправляется администратору только после загрузки чека).",
         reply_markup=kb,
         parse_mode="Markdown",
     )
@@ -398,7 +528,7 @@ async def on_receipt(message: types.Message):
         parse_mode="Markdown",
     )
     await message.answer(
-        "⏳ Чек отправлен на проверку!\nОбычно подтверждение занимает пару минут.",
+        "⏳ Чек принят и отправлен на проверку!\nОбычно подтверждение занимает пару минут. Вам сразу придёт уведомление.",
         reply_markup=client_kb(),
         parse_mode="Markdown",
     )
@@ -426,7 +556,7 @@ async def adm_ok_chk(call: types.CallbackQuery):
         )
         await bot.send_message(
             int(uid),
-            f"🎉 Оплата подтверждена!\nВаша подписка House VPN продлена до {new_exp}.",
+            f"🎉 Оплата подтверждена!\nВаша подписка House VPN продлена до {new_exp}.\nНажмите «📲 Подключиться» или «💻 Установить на ПК», чтобы забрать ключ.",
             reply_markup=client_kb(),
             parse_mode="Markdown",
         )
@@ -585,7 +715,9 @@ async def adm_ban(call: types.CallbackQuery):
         yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
         users[uid]["exp"] = yesterday
         save_users(users)
-        xui_sync_client(users[uid]["email"], yesterday, users[uid]["sub_id"], enable=False)
+        xui_sync_client(
+            users[uid]["email"], yesterday, users[uid]["sub_id"], enable=False
+        )
         await call.answer("Доступ отключён", show_alert=True)
         await adm_user_card(call)
 
